@@ -1,0 +1,87 @@
+#!/bin/sh
+set -eu
+
+main() {
+    if [ "$#" -eq 1 ] && { [ "$1" = "--help" ] || [ "$1" = "-h" ]; }; then
+        printf '%s\n' 'Usage: bootstrap' 'Opens an interactive fast-gh shell.'
+        exit 0
+    fi
+    if [ "$#" -ne 0 ]; then
+        echo 'fast-gh: no command arguments accepted; enter the interactive shell first' >&2
+        exit 2
+    fi
+    if ! ( : </dev/tty ) 2>/dev/null; then
+        echo 'fast-gh: an interactive terminal is required' >&2
+        exit 1
+    fi
+
+    [ "$(uname -s)" = Linux ] || { echo 'fast-gh: Linux / WSL is required' >&2; exit 1; }
+    case "$(uname -m)" in
+        x86_64|amd64) arch=x86_64; revision='@FAST_GH_RELEASE_X86_64@' ;;
+        aarch64|arm64) arch=aarch64; revision='@FAST_GH_RELEASE_AARCH64@' ;;
+        *) echo 'fast-gh: unsupported CPU architecture' >&2; exit 1 ;;
+    esac
+    case "$revision" in *[!0-9a-f]*) revision= ;; esac
+    origin=${FAST_GH_DOWNLOAD_ORIGIN:-https://gh.akkio.cc}
+    origin=${origin%/}
+    umask 077
+    tmp=
+    trap '[ -z "$tmp" ] || rm -rf -- "$tmp"' EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+
+    artifact=fast-gh-linux-$arch
+    if [ -n "$revision" ]; then artifact=$artifact-$revision; fi
+    cache=
+    if [ "$origin" = https://gh.akkio.cc ] && [ -n "$revision" ]; then
+        uid=$(id -u)
+        candidate=/tmp/fast-gh-cache-$uid
+        mkdir -m 700 -- "$candidate" 2>/dev/null || :
+        # Refuse a directory pre-created by another user in shared /tmp.
+        if [ -d "$candidate" ] && [ ! -L "$candidate" ] &&
+            [ "$(stat -c '%u:%a' -- "$candidate" 2>/dev/null)" = "$uid:700" ]; then
+            cache=$candidate
+        fi
+    fi
+
+    bin=
+    if [ -n "$cache" ]; then
+        cached=$cache/$artifact
+        if [ -f "$cached" ] && [ ! -L "$cached" ] && [ -x "$cached" ]; then
+            bin=$cached
+        fi
+    fi
+    if [ -z "$bin" ]; then
+        tmp=$(mktemp -d "${cache:-${TMPDIR:-/tmp}}/fast-gh.XXXXXXXX")
+        curl --compressed --proto '=https' --noproxy '*' -fsS --connect-timeout 10 --max-time 120 \
+            "$origin/downloads/$artifact" -o "$tmp/fast-gh"
+        chmod 700 "$tmp/fast-gh"
+        bin=$tmp/fast-gh
+        if [ -n "$cache" ] && [ -x "$bin" ]; then
+            # Publish only the complete file, even if two sessions start at once.
+            mv -fT -- "$bin" "$cached"
+            bin=$cached
+        elif [ -n "$cache" ]; then
+            # /tmp may be mounted noexec. Respect an executable TMPDIR when set.
+            fallback=$(mktemp -d "${TMPDIR:-/tmp}/fast-gh.XXXXXXXX")
+            if ! cp -- "$bin" "$fallback/fast-gh" || ! chmod 700 "$fallback/fast-gh"; then
+                rm -rf -- "$fallback"
+                exit 1
+            fi
+            rm -rf -- "$tmp"
+            tmp=$fallback
+            bin=$tmp/fast-gh
+        fi
+    fi
+    if [ -n "$cache" ] && [ "$bin" = "$cached" ]; then
+        touch -- "$bin" || :
+        find "$cache" -maxdepth 1 -type f -name 'fast-gh-linux-*' ! -name "$artifact" \
+            -mmin +10080 -delete 2>/dev/null || :
+    fi
+    export FAST_GH_API_URL="${FAST_GH_API_URL:-${origin%/}/api/available}"
+    # The pipe feeds sh its source, not the user's interactive session.
+    "$bin" </dev/tty
+}
+
+main "$@"
